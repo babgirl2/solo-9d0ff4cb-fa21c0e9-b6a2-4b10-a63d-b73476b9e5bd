@@ -27,6 +27,17 @@ class ControlBody(BaseModel):
     load_fail: bool | None = None
 
 
+class ExternalLoadBody(BaseModel):
+    # 模拟平台外作业直接在节点上加载模型（账外占用显存）
+    replica: str = Field(min_length=1, max_length=128)
+    model: str = Field(min_length=1, max_length=128)
+    mem_mb: int = Field(gt=0, le=1_000_000)
+
+
+class ExternalUnloadBody(BaseModel):
+    replica: str = Field(min_length=1, max_length=128)
+
+
 def create_app(
     node_id: str,
     name: str,
@@ -109,6 +120,13 @@ def create_app(
         if rec and rec["epoch"] == epoch and rec["status"] != "unloaded":
             rec["status"] = "unloaded"
 
+    async def external_finish_unload(rid: str, delay: float):
+        # 账外卸载：延迟后直接移除记录（节点上不再占用显存）
+        await asyncio.sleep(delay)
+        rec = replicas.get(rid)
+        if rec and rec["status"] == "unloading":
+            replicas.pop(rid, None)
+
     @app.post("/models/{model_name}/load")
     async def load(model_name: str, request: Request):
         params = request.query_params
@@ -166,6 +184,51 @@ def create_app(
                 {"replica": rid, "epoch": epoch, "status": "unknown"}, status_code=404
             )
         return {"replica": rid, "epoch": epoch, **rec}
+
+    @app.get("/inventory")
+    async def inventory():
+        """全量副本清单：平台单节点清查据此核对账外占用。
+
+        走数据面（受故障/失联模式影响），清查失败时平台应隔离节点而非乐观放行。
+        """
+        return {
+            "node_id": node_id,
+            "capacity_mb": capacity_mb,
+            "replicas": [
+                {"replica": rid, "model": rec["model"], "mem_mb": rec["mem_mb"],
+                 "epoch": rec["epoch"], "status": rec["status"]}
+                for rid, rec in replicas.items()
+            ],
+        }
+
+    @app.post("/external/load")
+    async def external_load(body: ExternalLoadBody):
+        """模拟平台外作业直接在节点加载：平台账本完全不知情（账外占用）。"""
+        replicas[body.replica] = {
+            "model": body.model, "mem_mb": body.mem_mb,
+            "epoch": 1, "status": "loaded",
+        }
+        await asyncio.sleep(control["ack_delay"])
+        return JSONResponse(
+            {"replica": body.replica, "status": "loaded", "mem_mb": body.mem_mb},
+            status_code=202,
+        )
+
+    @app.post("/external/unload")
+    async def external_unload(body: ExternalUnloadBody):
+        """模拟平台外作业自行卸载账外副本（隔离解除前的人工处置通道）。"""
+        rec = replicas.get(body.replica)
+        if not rec:
+            return JSONResponse(
+                {"replica": body.replica, "status": "unknown"}, status_code=200
+            )
+        rec["status"] = "unloading"
+        schedule(control["unload_delay"],
+                 external_finish_unload(body.replica, control["unload_delay"]))
+        await asyncio.sleep(control["ack_delay"])
+        return JSONResponse(
+            {"replica": body.replica, "status": "unloading"}, status_code=202
+        )
 
     @app.get("/state")
     async def full_state():

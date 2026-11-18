@@ -1,7 +1,8 @@
-"""调度核心：并发预留、加载编排、超时待核、恢复对账、失败重试。"""
+"""调度核心：并发预留、加载编排、超时待核、恢复对账、失败重试、单节点清查隔离。"""
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -107,12 +108,28 @@ def node_book() -> list[dict[str, Any]]:
     for r in rows:
         used = _node_usage(db.connect(), r["node_id"])
         rt = NODE_RUNTIME.get(r["node_id"], {})
+        detail_obj: dict[str, Any] = {}
+        if r["last_audit_detail"]:
+            try:
+                detail_obj = json.loads(r["last_audit_detail"])
+            except (ValueError, TypeError):
+                detail_obj = {}
         out.append({
             "node_id": r["node_id"], "name": r["name"], "base_url": r["base_url"],
             "capacity_mb": r["capacity_mb"], "used_mb": used,
             "free_mb": r["capacity_mb"] - used,
             "online": rt.get("online"), "detail": rt.get("detail", ""),
             "mode": rt.get("mode", ""), "last_check": rt.get("last_check"),
+            # 单节点清查 / 隔离（持久态，重启不丢失）
+            "quarantined": bool(r["quarantined"]),
+            "quarantine_reason": r["quarantine_reason"],
+            "audit_seq": r["audit_seq"],
+            "last_audit_at": r["last_audit_at"],
+            "last_audit_status": r["last_audit_status"],
+            "last_audit_status_cn": models.AUDIT_STATUS_CN.get(
+                r["last_audit_status"], r["last_audit_status"] or "尚未清查"),
+            "last_audit_detail": detail_obj,
+            "off_book_replicas": detail_obj.get("off_book_replicas", []),
         })
     return out
 
@@ -130,11 +147,21 @@ def create_deployment(model_name: str, mem_per_replica_mb: int, replica_count: i
     dep_id = "dep-" + uuid.uuid4().hex[:10]
     with db.tx() as conn:
         nodes = conn.execute("SELECT * FROM nodes ORDER BY node_id").fetchall()
-        if replica_count > len(nodes):
-            raise HTTPException(409, f"可用节点仅 {len(nodes)} 台，无法满足 {replica_count} 副本分处不同节点")
+        # 隔离节点不得参与新部署分配（检查与预留处于同一串行写事务，提交无法绕过）
+        eligible = [n for n in nodes if not n["quarantined"]]
+        quarantined = [n["name"] for n in nodes if n["quarantined"]]
+        if quarantined:
+            log_event(conn, "DEPLOY_BLOCKED",
+                      f"部署 {model_name} 提交时排除已隔离节点：{','.join(quarantined)}")
+        if replica_count > len(eligible):
+            raise HTTPException(
+                409,
+                f"未隔离可用节点仅 {len(eligible)} 台（已隔离："
+                f"{','.join(quarantined) or '无'}），无法满足 {replica_count} 副本分处不同节点",
+            )
 
-        # 单节点容量检查
-        for n in nodes:
+        # 单节点容量检查（只针对可分配节点）
+        for n in eligible:
             if mem_per_replica_mb > n["capacity_mb"]:
                 raise HTTPException(
                     400, f"副本显存 {mem_per_replica_mb}MB 超过节点 {n['name']} 容量 {n['capacity_mb']}MB"
@@ -142,7 +169,7 @@ def create_deployment(model_name: str, mem_per_replica_mb: int, replica_count: i
 
         # 账本预留：仅统计仍占用显存的副本；整个分配在一个写事务内完成
         candidates = []
-        for n in nodes:
+        for n in eligible:
             used = _node_usage(conn, n["node_id"])
             free = n["capacity_mb"] - used
             candidates.append((free, n))
@@ -509,8 +536,16 @@ def retry_deployment(dep_id: str) -> dict:
                 raise HTTPException(409, "旧副本仍占用显存，需先对账释放，不能重试")
 
         nodes = conn.execute("SELECT * FROM nodes ORDER BY node_id").fetchall()
+        eligible = [n for n in nodes if not n["quarantined"]]
+        if len(eligible) < dep["replica_count"]:
+            q = ",".join(n["name"] for n in nodes if n["quarantined"])
+            raise HTTPException(
+                409,
+                f"重试被隔离规则拦截：未隔离节点仅 {len(eligible)} 台（已隔离：{q or '无'}），"
+                f"无法满足 {dep['replica_count']} 副本",
+            )
         candidates = []
-        for n in nodes:
+        for n in eligible:
             free = n["capacity_mb"] - _node_usage(conn, n["node_id"])
             candidates.append((free, n))
         candidates.sort(key=lambda x: x[0], reverse=True)
@@ -569,6 +604,188 @@ async def health_monitor_once() -> None:
                     log_event(conn, "NODE_LOST",
                               f"{n.name} 健康探测失联：{result.error}，相关占用保留待核",
                               node_id=n.node_id)
+
+
+# ---------------------------------------------------------------- 单节点清查 / 隔离
+def _quarantine(conn, node_id: str, reason: str, detail: dict[str, Any],
+                audit_status: str, seq: int, ts: str) -> bool:
+    """落隔离结论。返回是否为新进入隔离（此前未隔离）。"""
+    row = conn.execute("SELECT quarantined FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+    was = bool(row["quarantined"])
+    conn.execute(
+        "UPDATE nodes SET quarantined=1,quarantine_reason=?,"
+        "last_audit_at=?,last_audit_status=?,last_audit_detail=?,audit_seq=? WHERE node_id=?",
+        (reason, ts, audit_status, json.dumps(detail, ensure_ascii=False), seq, node_id),
+    )
+    return not was
+
+
+def _lift_quarantine(conn, node_id: str, detail: dict[str, Any], seq: int, ts: str) -> bool:
+    """解除隔离：仅当本次清查确认可达且无账外占用时调用。返回是否发生解除。"""
+    row = conn.execute("SELECT quarantined FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+    was = bool(row["quarantined"])
+    conn.execute(
+        "UPDATE nodes SET quarantined=0,quarantine_reason=NULL,"
+        "last_audit_at=?,last_audit_status=?,last_audit_detail=?,audit_seq=? WHERE node_id=?",
+        (ts, models.AUDIT_CLEAN, json.dumps(detail, ensure_ascii=False), seq, node_id),
+    )
+    return was
+
+
+async def audit_node(node_id: str) -> dict[str, Any]:
+    """单节点清查：核对节点上加载中/已加载/卸载中的副本是否都计入平台预留。
+
+    发现账外副本或清查失败 -> 隔离该节点；只有再次清查确认可达且无账外占用才解除。
+    并发安全：每次清查在事务内领取单调递增 audit_seq，结果落地前比对当前序号，
+    较旧的清查结果（含解除隔离结论）一律丢弃，不能覆盖较新的隔离结论。
+    """
+    if node_id not in config.NODE_MAP:
+        raise HTTPException(404, "节点不存在")
+    node = config.NODE_MAP[node_id]
+
+    # 1) 领取本次清查序号（事务内自增，并发清查天然串行且序号单调）
+    with db.tx() as conn:
+        row = conn.execute("SELECT audit_seq FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+        seq = row["audit_seq"] + 1
+        conn.execute("UPDATE nodes SET audit_seq=? WHERE node_id=?", (seq, node_id))
+
+    # 2) 网络清查在事务外执行（避免长事务阻塞部署写事务）
+    result = await node_client.inventory(node.base_url)
+    ts = now()
+
+    with db.tx() as conn:
+        cur = conn.execute("SELECT * FROM nodes WHERE node_id=?", (node_id,)).fetchone()
+        # 3) 旧结果防护：期间已有更新的清查落地 -> 本次结论整体丢弃
+        if cur["audit_seq"] != seq:
+            note = (f"清查序号 seq={seq} 已过期（当前 seq={cur['audit_seq']}），"
+                    "旧结果丢弃，隔离结论以较新清查为准")
+            log_event(conn, "AUDIT_STALE", note, node_id=node_id)
+            return {
+                "node_id": node_id, "seq": seq, "stale": True,
+                "status": models.AUDIT_STALE,
+                "status_cn": models.AUDIT_STATUS_CN[models.AUDIT_STALE],
+                "quarantined": bool(cur["quarantined"]),
+                "quarantine_reason": cur["quarantine_reason"],
+                "off_book_replicas": [], "note": note,
+            }
+
+        reserved_rows = conn.execute(
+            "SELECT id,mem_mb,status FROM replicas WHERE node_id=? AND status IN (%s)"
+            % ",".join("?" * len(config.RESERVED_STATUSES)),
+            (node_id, *config.RESERVED_STATUSES),
+        ).fetchall()
+        reserved_ids = {r["id"] for r in reserved_rows}
+
+        # ---- 情形 A：清查失败（超时/连接失败/显式 HTTP 故障）-> 隔离
+        if not result.ok:
+            reason = f"清查失败，节点状态不可知：{result.error}"
+            entered = _quarantine(conn, node_id, reason,
+                                  {"note": reason, "seq": seq, "off_book_replicas": []},
+                                  models.AUDIT_FAILED, seq, ts)
+            mark_node_lost(node_id, result.error)
+            log_event(conn, "AUDIT_FAILED", reason, node_id=node_id)
+            if entered:
+                log_event(conn, "NODE_QUARANTINED",
+                          f"{node.name} 因清查失败进入隔离：新部署不得分配，已有副本及预留不变",
+                          node_id=node_id)
+            return {
+                "node_id": node_id, "seq": seq, "stale": False,
+                "status": models.AUDIT_FAILED,
+                "status_cn": models.AUDIT_STATUS_CN[models.AUDIT_FAILED],
+                "quarantined": True, "quarantine_entered": entered,
+                "quarantine_reason": reason, "off_book_replicas": [],
+                "reserved_replica_ids": sorted(reserved_ids), "note": reason,
+            }
+
+        mark_node_online(node_id)
+        remote = (result.data or {}).get("replicas", [])
+        held = [r for r in remote if r.get("status") in models.REMOTE_HELD_STATUSES]
+        # 账外：节点上仍占显存，却不在平台当前预留集合内
+        off_book = [r for r in held if r.get("replica") not in reserved_ids]
+
+        # ---- 情形 B：发现账外副本 -> 隔离（不动已有副本与预留）
+        if off_book:
+            total = sum(int(r.get("mem_mb") or 0) for r in off_book)
+            desc = "、".join(
+                f"{r.get('replica')}({r.get('status')},{r.get('mem_mb')}MB)" for r in off_book
+            )
+            reason = f"发现 {len(off_book)} 个账外副本，合计 {total}MB：{desc}"
+            detail = {"note": reason, "seq": seq, "off_book_replicas": off_book,
+                      "off_book_total_mb": total, "reserved_replica_ids": sorted(reserved_ids)}
+            entered = _quarantine(conn, node_id, reason, detail,
+                                  models.AUDIT_OFFBOOK, seq, ts)
+            log_event(conn, "AUDIT_OFFBOOK", reason, node_id=node_id)
+            if entered:
+                log_event(conn, "NODE_QUARANTINED",
+                          f"{node.name} 发现账外显存占用，进入隔离：新部署不得分配，"
+                          "已有副本及预留保持不变", node_id=node_id)
+            return {
+                "node_id": node_id, "seq": seq, "stale": False,
+                "status": models.AUDIT_OFFBOOK,
+                "status_cn": models.AUDIT_STATUS_CN[models.AUDIT_OFFBOOK],
+                "quarantined": True, "quarantine_entered": entered,
+                "quarantine_reason": reason,
+                "off_book_replicas": off_book,
+                "off_book_total_mb": total,
+                "reserved_replica_ids": sorted(reserved_ids),
+                "remote_held_count": len(held), "note": reason,
+            }
+
+        # ---- 情形 C：可达且无账外 -> 可解除隔离（若此前在隔离）
+        detail_text = (f"清查通过：节点 {len(held)} 个占用中副本全部与平台预留一致，"
+                       f"无账外占用（seq={seq}）")
+        was_quarantined = bool(cur["quarantined"])
+        lifted = _lift_quarantine(conn, node_id,
+                                  {"note": detail_text, "seq": seq,
+                                   "off_book_replicas": [], "remote_held_count": len(held)},
+                                  seq, ts)
+        log_event(conn, "AUDIT_CLEAN",
+                  detail_text + ("，解除隔离" if lifted else ""), node_id=node_id)
+        if lifted:
+            log_event(conn, "NODE_QUARANTINE_LIFTED",
+                      f"{node.name} 再次清查确认可达且无账外占用，解除隔离，恢复可分配",
+                      node_id=node_id)
+        return {
+            "node_id": node_id, "seq": seq, "stale": False,
+            "status": models.AUDIT_CLEAN,
+            "status_cn": models.AUDIT_STATUS_CN[models.AUDIT_CLEAN],
+            "quarantined": False, "quarantine_lifted": lifted,
+            "was_quarantined": was_quarantined,
+            "off_book_replicas": [], "off_book_total_mb": 0,
+            "reserved_replica_ids": sorted(reserved_ids),
+            "remote_held_count": len(held), "note": detail_text,
+        }
+
+
+async def external_load(node_id: str, replica: str, model: str, mem_mb: int) -> dict[str, Any]:
+    """演示/演练：向节点注入一笔平台外加载（账本外占用显存）。"""
+    if node_id not in config.NODE_MAP:
+        raise HTTPException(404, "节点不存在")
+    node = config.NODE_MAP[node_id]
+    result = await node_client.external_load(node.base_url, replica, model, mem_mb)
+    if not result.ok:
+        raise HTTPException(502, f"账外加载注入失败：{result.error}")
+    with db.tx() as conn:
+        log_event(conn, "EXTERNAL_LOAD",
+                  f"演练：平台外作业在 {node.name} 直接加载 {replica}"
+                  f"（模型 {model}，{mem_mb}MB），平台账本未计入，需清查发现",
+                  node_id=node_id)
+    return result.data or {}
+
+
+async def external_unload(node_id: str, replica: str) -> dict[str, Any]:
+    """演示/演练：通知节点卸载一笔账外副本（隔离期间人工清理，不触碰平台副本）。"""
+    if node_id not in config.NODE_MAP:
+        raise HTTPException(404, "节点不存在")
+    node = config.NODE_MAP[node_id]
+    result = await node_client.external_unload(node.base_url, replica)
+    if not result.ok:
+        raise HTTPException(502, f"账外卸载失败：{result.error}")
+    with db.tx() as conn:
+        log_event(conn, "EXTERNAL_UNLOAD",
+                  f"演练：通知 {node.name} 卸载账外副本 {replica}（平台副本与预留不变）",
+                  node_id=node_id)
+    return result.data or {}
 
 
 # ---------------------------------------------------------------- 查询

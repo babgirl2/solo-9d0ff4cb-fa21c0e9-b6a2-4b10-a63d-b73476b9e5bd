@@ -29,6 +29,16 @@ class ControlBody(BaseModel):
     load_fail: bool | None = None
 
 
+class ExternalLoadBody(BaseModel):
+    replica: str = Field(min_length=1, max_length=128)
+    model: str = Field(min_length=1, max_length=128)
+    mem_mb: int = Field(gt=0, le=1_000_000)
+
+
+class ExternalUnloadBody(BaseModel):
+    replica: str = Field(min_length=1, max_length=128)
+
+
 async def _poll_loop() -> None:
     while True:
         try:
@@ -135,3 +145,23 @@ async def node_reset(node_id: str):
         return r.json()
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"重置指令送达失败：{exc.__class__.__name__}")
+
+
+@app.post("/api/nodes/{node_id}/audit")
+async def node_audit(node_id: str):
+    """单节点清查：发现账外副本或清查失败即隔离；再次清查通过才解除。"""
+    return await service.audit_node(node_id)
+
+
+@app.post("/api/nodes/{node_id}/external-load")
+async def node_external_load(node_id: str, body: ExternalLoadBody):
+    """演练：模拟平台外作业直接在节点加载模型（制造账外显存占用）。"""
+    return await service.external_load(
+        node_id, body.replica.strip(), body.model.strip(), body.mem_mb
+    )
+
+
+@app.post("/api/nodes/{node_id}/external-unload")
+async def node_external_unload(node_id: str, body: ExternalUnloadBody):
+    """演练：卸载节点上的账外副本（不影响平台已登记的副本与预留）。"""
+    return await service.external_unload(node_id, body.replica.strip())

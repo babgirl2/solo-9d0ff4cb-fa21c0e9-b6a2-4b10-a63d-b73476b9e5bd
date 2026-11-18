@@ -18,7 +18,13 @@ CREATE TABLE IF NOT EXISTS nodes (
     name         TEXT NOT NULL,
     base_url     TEXT NOT NULL,
     capacity_mb  INTEGER NOT NULL,
-    created_at   TEXT NOT NULL
+    created_at   TEXT NOT NULL,
+    quarantined       INTEGER NOT NULL DEFAULT 0,
+    quarantine_reason TEXT,
+    audit_seq         INTEGER NOT NULL DEFAULT 0,
+    last_audit_at     TEXT,
+    last_audit_status TEXT,
+    last_audit_detail TEXT
 );
 CREATE TABLE IF NOT EXISTS deployments (
     id                    TEXT PRIMARY KEY,
@@ -59,6 +65,23 @@ CREATE TABLE IF NOT EXISTS events (
 );
 """
 
+# 旧版数据库（无隔离/清查字段）的增量迁移
+_NODE_MIGRATIONS = (
+    ("quarantined", "ALTER TABLE nodes ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0"),
+    ("quarantine_reason", "ALTER TABLE nodes ADD COLUMN quarantine_reason TEXT"),
+    ("audit_seq", "ALTER TABLE nodes ADD COLUMN audit_seq INTEGER NOT NULL DEFAULT 0"),
+    ("last_audit_at", "ALTER TABLE nodes ADD COLUMN last_audit_at TEXT"),
+    ("last_audit_status", "ALTER TABLE nodes ADD COLUMN last_audit_status TEXT"),
+    ("last_audit_detail", "ALTER TABLE nodes ADD COLUMN last_audit_detail TEXT"),
+)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(nodes)").fetchall()}
+    for col, ddl in _NODE_MIGRATIONS:
+        if col not in cols:
+            conn.execute(ddl)
+
 
 def connect() -> sqlite3.Connection:
     global _conn
@@ -70,6 +93,8 @@ def connect() -> sqlite3.Connection:
         _conn.execute("PRAGMA foreign_keys=ON")
         _conn.execute("PRAGMA busy_timeout=30000")
         _conn.executescript(SCHEMA)
+        _migrate(_conn)
+        _conn.commit()
     return _conn
 
 

@@ -51,3 +51,20 @@ DEP_BADGE = {
     DEP_FAILED: "danger",
     DEP_UNVERIFIED: "warning",
 }
+
+# 节点清查结论
+AUDIT_CLEAN = "CLEAN"              # 可达且无账外占用
+AUDIT_OFFBOOK = "OFFBOOK"          # 发现账外副本，已隔离
+AUDIT_FAILED = "FAILED"            # 清查失败（节点不可达/请求被拒），已隔离
+AUDIT_STALE = "STALE"              # 并发清查的旧结果，已丢弃，未改变隔离结论
+
+AUDIT_STATUS_CN = {
+    AUDIT_CLEAN: "正常无账外",
+    AUDIT_OFFBOOK: "发现账外副本",
+    AUDIT_FAILED: "清查失败",
+    AUDIT_STALE: "旧结果已丢弃",
+}
+
+# 清查时认定为“节点上仍占着显存”的远端副本状态
+# 加载中 / 已加载 / 卸载中 都必须能在平台当前预留中找到对应，否则即账外
+REMOTE_HELD_STATUSES = ("loading", "loaded", "unloading")

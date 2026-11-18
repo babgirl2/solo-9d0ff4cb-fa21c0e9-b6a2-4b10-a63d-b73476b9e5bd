@@ -50,12 +50,14 @@ class RoutingTransport(httpx.AsyncBaseTransport):
 
 @pytest.fixture
 async def client():
-    # 每台模拟器独立实例、独立内存态；每用例全新 SQLite 库
-    os.makedirs(TEST_DIR, exist_ok=True)
-    if os.path.exists(os.environ["PLATFORM_DB"]):
-        os.remove(os.environ["PLATFORM_DB"])
+    # 每台模拟器独立实例、独立内存态；每用例使用全新唯一 SQLite 文件。
+    # 模块级 sqlite 连接是单例：删除同名文件会让旧连接指向失效 inode，
+    # 因此用唯一文件名 + 重置连接单例保证用例/文件间完全隔离。
     from app import db as db_mod
+    db_path = os.path.join(TEST_DIR, f"test-{uuid.uuid4().hex[:8]}.db")
+    config.DB_PATH = db_path
     db_mod._conn = None
+    os.makedirs(TEST_DIR, exist_ok=True)
     # ASGI 测试传输下用 0 表示直接抛连接异常；真实 uvicorn 下用长挂起复现超时
     sim_a = simulator.create_app("node-a", "模拟节点A", 8192, 0.3, 0.15,
                                  unreachable_sleep=0)

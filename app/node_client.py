@@ -124,3 +124,49 @@ async def query_replica(base_url: str, replica_id: str, epoch: int) -> CallResul
     except (httpx.HTTPError, OSError) as exc:
         return CallResult(False, connect_error=True,
                           error=f"连接失败（节点失联，继续待核）: {exc.__class__.__name__}")
+
+
+async def inventory(base_url: str) -> CallResult:
+    """拉取节点全量副本清单（数据面，失联/故障时失败 -> 清查失败应隔离）。"""
+    try:
+        c = await client()
+        r = await c.get(f"{base_url}/inventory")
+        if r.status_code == 200:
+            return CallResult(True, 200, r.json())
+        return CallResult(False, r.status_code, error=f"清查被拒(HTTP {r.status_code})")
+    except httpx.TimeoutException:
+        return CallResult(False, timed_out=True, error="清查请求超时（节点不可达）")
+    except (httpx.HTTPError, OSError) as exc:
+        return CallResult(False, connect_error=True,
+                          error=f"清查连接失败（节点不可达）: {exc.__class__.__name__}")
+
+
+async def external_load(base_url: str, replica: str, model: str, mem_mb: int) -> CallResult:
+    """演示用：模拟平台外作业直接在节点加载（账外占用）。"""
+    try:
+        c = await client()
+        r = await c.post(f"{base_url}/external/load",
+                         json={"replica": replica, "model": model, "mem_mb": mem_mb})
+        if r.status_code in (200, 202):
+            return CallResult(True, r.status_code, r.json())
+        return CallResult(False, r.status_code, error=f"账外加载被拒(HTTP {r.status_code})")
+    except httpx.TimeoutException:
+        return CallResult(False, timed_out=True, error="账外加载请求超时")
+    except (httpx.HTTPError, OSError) as exc:
+        return CallResult(False, connect_error=True,
+                          error=f"账外加载连接失败: {exc.__class__.__name__}")
+
+
+async def external_unload(base_url: str, replica: str) -> CallResult:
+    """演示用：模拟平台外作业自行卸载账外副本。"""
+    try:
+        c = await client()
+        r = await c.post(f"{base_url}/external/unload", json={"replica": replica})
+        if r.status_code in (200, 202):
+            return CallResult(True, r.status_code, r.json())
+        return CallResult(False, r.status_code, error=f"账外卸载被拒(HTTP {r.status_code})")
+    except httpx.TimeoutException:
+        return CallResult(False, timed_out=True, error="账外卸载请求超时")
+    except (httpx.HTTPError, OSError) as exc:
+        return CallResult(False, connect_error=True,
+                          error=f"账外卸载连接失败: {exc.__class__.__name__}")

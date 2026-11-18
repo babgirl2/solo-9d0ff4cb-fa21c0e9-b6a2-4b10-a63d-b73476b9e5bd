@@ -18,7 +18,13 @@
   .card { background:#fff; border:1px solid var(--border); border-radius:10px; padding:16px; margin-bottom:16px; }
   .card h2 { font-size:15px; margin:0 0 12px; color:#0f2742; }
   .node { border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-bottom:10px; }
-  .node .title { display:flex; justify-content:space-between; align-items:center; font-weight:600; }
+  .node.quarantined { border:2px solid #dc2626; background:#fef2f2; }
+  .node .title { display:flex; justify-content:space-between; align-items:center; font-weight:600; gap:8px; flex-wrap:wrap; }
+  .offbook { width:100%; font-size:12px; background:#fff1f2; border:1px solid #fecdd3;
+             border-radius:6px; padding:6px 8px; margin-top:6px; }
+  .offbook table { font-size:12px; } .offbook th,.offbook td{ padding:3px 6px; }
+  .audit-line { margin-top:6px; font-size:12px; }
+  button.small { padding:3px 10px; font-size:12px; }
   .bar { height:8px; background:#e5e7eb; border-radius:4px; overflow:hidden; margin:8px 0 6px; }
   .bar > div { height:100%; background:var(--blue); }
   .bar > div.warn { background:#d97706; } .bar > div.full { background:#dc2626; }
@@ -129,13 +135,73 @@ function renderNodes(nodes){
     const cls = pct>=100?'full':(pct>=70?'warn':'');
     const online = n.online===true ? badge('在线','success')
       : n.online===false ? badge('失联','danger') : badge('未探测','secondary');
-    return `<div class="node">
-      <div class="title"><span>${esc(n.name)} <span class="muted">(${esc(n.node_id)})</span></span>${online}</div>
+    const q = n.quarantined ? badge('已隔离·禁分配','danger') : badge('可分配','success');
+    const auditBadge = n.last_audit_status==='CLEAN' ? badge(n.last_audit_status_cn,'success')
+      : n.last_audit_status==='OFFBOOK' ? badge(n.last_audit_status_cn,'danger')
+      : n.last_audit_status==='FAILED' ? badge(n.last_audit_status_cn,'warning')
+      : badge(n.last_audit_status_cn||'尚未清查','secondary');
+    let offbookHtml = '';
+    if(n.quarantined && n.last_audit_status==='OFFBOOK'){
+      // 最近一次清查发现的账外副本（结果详情中保留副本清单）
+      offbookHtml = `<div class="offbook"><b>账外占用（未计入平台预留）</b><table>
+        <thead><tr><th>副本ID</th><th>远端状态</th><th>显存MB</th></tr></thead><tbody>
+        ${(n.off_book_replicas||[]).map(r=>`<tr><td>${esc(r.replica)}</td><td>${esc(r.status)}</td>
+          <td>${esc(r.mem_mb)}
+            <button class="ghost small" style="margin-left:8px" onclick="extUnload('${n.node_id}','${esc(r.replica)}')">通知卸载</button>
+          </td></tr>`).join('')}
+        </tbody></table>
+        <div class="muted">清理后需再次清查确认无账外占用，节点才会解除隔离。</div></div>`;
+    }
+    const qReason = n.quarantined && n.quarantine_reason
+      ? `<div class="reason" style="color:#991b1b">隔离原因：${esc(n.quarantine_reason)}</div>` : '';
+    return `<div class="node ${n.quarantined?'quarantined':''}">
+      <div class="title"><span>${esc(n.name)} <span class="muted">(${esc(n.node_id)})</span></span>
+        <span>${online} ${q}</span></div>
       <div class="bar"><div class="${cls}" style="width:${pct}%"></div></div>
       <div class="muted">已预留 ${n.used_mb} / ${n.capacity_mb} MB · 剩余 ${n.free_mb} MB
       ${n.mode?` · 模拟模式: ${esc(n.mode)}`:''}<br>${esc(n.detail||'')} · ${esc(n.last_check||'')}</div>
+      ${qReason}
+      <div class="audit-line">最近清查：${auditBadge}
+        <span class="muted">seq ${n.audit_seq} · ${esc(n.last_audit_at||'未清查')}</span>
+        <button class="small" style="margin-left:8px" onclick="auditNode('${n.node_id}')">单节点清查</button>
+      </div>
+      ${offbookHtml}
     </div>`;
   }).join('');
+}
+
+async function auditNode(id){
+  try{
+    const r = await api(`/api/nodes/${id}/audit`,{method:'POST'});
+    if(r.stale){ toast('清查结果已过期被丢弃（有更新的清查结论）：'+id, true); }
+    else if(r.status==='CLEAN'){
+      toast(r.quarantine_lifted ? '清查通过，节点已解除隔离：'+id : '清查通过，无账外占用：'+id);
+    } else {
+      toast((r.status==='OFFBOOK'?'发现账外副本，节点已隔离：':'清查失败，节点已隔离：')+id, true);
+      if(r.note) toast(r.note, true);
+    }
+    refresh();
+  }catch(e){ toast(e.message,true); }
+}
+async function extLoad(id){
+  const replica = prompt('输入账外副本ID（平台账本不会记录）', 'ext-'+Math.random().toString(36).slice(2,8));
+  if(!replica) return;
+  const model = prompt('模型名', 'shadow-model');
+  if(!model) return;
+  const mem = Number(prompt('占用显存(MB)', '1024'));
+  if(!mem) return;
+  try{
+    await api(`/api/nodes/${id}/external-load`,
+      {method:'POST', body:JSON.stringify({replica, model, mem_mb:mem})});
+    toast('已在节点 '+id+' 注入账外加载 '+replica); refresh();
+  }catch(e){ toast(e.message,true); }
+}
+async function extUnload(id, replica){
+  try{
+    await api(`/api/nodes/${id}/external-unload`,
+      {method:'POST', body:JSON.stringify({replica})});
+    toast('已通知节点卸载账外副本 '+replica+'，请再次清查'); refresh();
+  }catch(e){ toast(e.message,true); }
 }
 
 function renderFaults(nodes){
@@ -148,6 +214,7 @@ function renderFaults(nodes){
       <button class="danger" onclick="setControl('${n.node_id}',{mode:'unreachable'})">模拟失联</button>
       <button class="ghost" onclick="setControl('${n.node_id}',{load_fail:true})">下次加载失败</button>
       <button class="ghost" onclick="setControl('${n.node_id}',{load_fail:false,ack_delay:4})">迟到回执4s</button>
+      <button class="warn" onclick="extLoad('${n.node_id}')">模拟平台外加载（账外占用）</button>
       <button class="ghost" onclick="resetNode('${n.node_id}')">重置节点</button>
     </div>`).join('');
 }
